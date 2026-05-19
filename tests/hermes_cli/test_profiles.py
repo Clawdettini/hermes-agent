@@ -10,6 +10,7 @@ import io
 import os
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -32,6 +33,8 @@ from hermes_cli.profiles import (
     _get_profiles_root,
     _get_default_hermes_home,
     seed_profile_skills,
+    read_profile_model,
+    set_profile_model,
     has_bundled_skills_opt_out,
     NO_BUNDLED_SKILLS_MARKER,
 )
@@ -477,6 +480,164 @@ class TestListProfiles:
         profiles = list_profiles()
         assert profiles[0].name == "default"
         assert profiles[0].is_default is True
+
+
+# ===================================================================
+# TestProfileModel
+# ===================================================================
+
+class TestProfileModel:
+    """Tests for per-profile main model helpers."""
+
+    def test_read_profile_model_supports_dict_and_string(self, profile_env):
+        tmp_path = profile_env
+        default_home = tmp_path / ".hermes"
+        default_home.joinpath("config.yaml").write_text(
+            "model:\n  provider: openrouter\n  default: anthropic/claude-sonnet\n"
+        )
+        profile_dir = create_profile("coder", no_alias=True)
+        profile_dir.joinpath("config.yaml").write_text("model: gpt-4\n")
+
+        assert read_profile_model("default") == ("anthropic/claude-sonnet", "openrouter")
+        assert read_profile_model("coder") == ("gpt-4", None)
+
+    def test_set_profile_model_only_writes_target_profile(self, profile_env):
+        tmp_path = profile_env
+        default_home = tmp_path / ".hermes"
+        default_home.joinpath("config.yaml").write_text(
+            "model:\n  provider: openrouter\n  default: default-model\n"
+        )
+        coder_dir = create_profile("coder", no_alias=True)
+        coder_dir.joinpath("config.yaml").write_text(
+            "model:\n  provider: anthropic\n  default: old-coder\n"
+        )
+
+        set_profile_model("coder", provider="openai-codex", model="gpt-5.5-codex")
+
+        assert read_profile_model("coder") == ("gpt-5.5-codex", "openai-codex")
+        assert read_profile_model("default") == ("default-model", "openrouter")
+
+    def test_set_default_model_does_not_alter_named_profile(self, profile_env):
+        tmp_path = profile_env
+        default_home = tmp_path / ".hermes"
+        default_home.joinpath("config.yaml").write_text("model: old-default\n")
+        coder_dir = create_profile("coder", no_alias=True)
+        coder_dir.joinpath("config.yaml").write_text(
+            "model:\n  provider: anthropic\n  default: coder-model\n"
+        )
+
+        set_profile_model("default", provider="openrouter", model="new-default")
+
+        assert read_profile_model("default") == ("new-default", "openrouter")
+        assert read_profile_model("coder") == ("coder-model", "anthropic")
+
+    def test_set_profile_model_upgrades_bare_string_and_preserves_unrelated_keys(self, profile_env):
+        profile_dir = create_profile("coder", no_alias=True)
+        profile_dir.joinpath("config.yaml").write_text(
+            "model: old-model\nproviders:\n  keepme:\n    api_mode: chat\ntoolsets:\n  web: true\n"
+        )
+
+        set_profile_model("coder", provider="anthropic", model="claude-opus")
+
+        import yaml
+        cfg = yaml.safe_load(profile_dir.joinpath("config.yaml").read_text())
+        assert cfg["model"] == {"provider": "anthropic", "default": "claude-opus"}
+        assert cfg["providers"]["keepme"]["api_mode"] == "chat"
+        assert cfg["toolsets"]["web"] is True
+
+    def test_set_profile_model_clears_stale_base_url_and_context_length(self, profile_env):
+        profile_dir = create_profile("coder", no_alias=True)
+        profile_dir.joinpath("config.yaml").write_text(
+            "model:\n  provider: custom\n  default: old\n  base_url: https://old.example/v1\n  context_length: 1234\n  api_mode: chat_completions\n  api_key: stale-secret\n"
+        )
+
+        set_profile_model("coder", provider="openrouter", model="new")
+
+        import yaml
+        cfg = yaml.safe_load(profile_dir.joinpath("config.yaml").read_text())
+        assert cfg["model"]["provider"] == "openrouter"
+        assert cfg["model"]["default"] == "new"
+        assert cfg["model"]["base_url"] == ""
+        assert "context_length" not in cfg["model"]
+        assert "api_mode" not in cfg["model"]
+        assert "api_key" not in cfg["model"]
+
+    def test_set_profile_model_keeps_explicit_base_url_and_context_length(self, profile_env):
+        profile_dir = create_profile("coder", no_alias=True)
+
+        set_profile_model(
+            profile_dir,
+            provider="custom",
+            model="local-model",
+            base_url="http://localhost:8000/v1",
+            context_length=8192,
+        )
+
+        import yaml
+        cfg = yaml.safe_load(profile_dir.joinpath("config.yaml").read_text())
+        assert cfg["model"]["base_url"] == "http://localhost:8000/v1"
+        assert cfg["model"]["context_length"] == 8192
+
+    def test_set_profile_model_validates_non_empty_values(self, profile_env):
+        create_profile("coder", no_alias=True)
+        with pytest.raises(ValueError, match="provider"):
+            set_profile_model("coder", provider=" ", model="model")
+        with pytest.raises(ValueError, match="model"):
+            set_profile_model("coder", provider="provider", model=" ")
+
+    def test_set_profile_model_rejects_non_positive_context_length(self, profile_env):
+        create_profile("coder", no_alias=True)
+        with pytest.raises(ValueError, match="positive integer"):
+            set_profile_model("coder", provider="provider", model="model", context_length=0)
+        with pytest.raises(ValueError, match="positive integer"):
+            set_profile_model("coder", provider="provider", model="model", context_length=-1)
+
+    def test_set_profile_model_treats_string_paths_as_invalid_profile_names(self, profile_env, tmp_path):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        with pytest.raises(ValueError):
+            set_profile_model(str(outside), provider="openrouter", model="model")
+        assert not outside.joinpath("config.yaml").exists()
+
+    def test_profile_set_model_cli_updates_target_profile(self, profile_env, capsys):
+        create_profile("coder", no_alias=True)
+        from hermes_cli.main import cmd_profile
+
+        cmd_profile(SimpleNamespace(
+            profile_action="set-model",
+            profile_name="coder",
+            provider="openrouter",
+            model="anthropic/claude-sonnet",
+            base_url="",
+            context_length=None,
+        ))
+
+        out = capsys.readouterr().out
+        assert "Set main model for profile 'coder'" in out
+        assert "Restart any running gateway/session" in out
+        assert read_profile_model("coder") == ("anthropic/claude-sonnet", "openrouter")
+
+    def test_profile_set_model_cli_rejects_string_paths(self, profile_env, tmp_path):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        from hermes_cli.main import cmd_profile
+
+        with pytest.raises(SystemExit) as exc:
+            cmd_profile(SimpleNamespace(
+                profile_action="set-model",
+                profile_name=str(outside),
+                provider="openrouter",
+                model="model",
+                base_url="",
+                context_length=None,
+            ))
+
+        assert exc.value.code == 1
+        assert not outside.joinpath("config.yaml").exists()
+
+    def test_set_profile_model_missing_named_profile_raises(self, profile_env):
+        with pytest.raises(FileNotFoundError):
+            set_profile_model("missing", provider="openrouter", model="model")
 
 
 # ===================================================================

@@ -32,6 +32,14 @@ hermes profile create mybot
 
 Creates a fresh profile with bundled skills seeded. Run `mybot setup` to configure API keys, model, and gateway tokens.
 
+If you plan to use this profile as a kanban worker (or want the kanban orchestrator to route work to it), pass `--description "<role>"` at create time so the orchestrator knows what it's good at:
+
+```bash
+hermes profile create researcher --description "Reads source code and external docs, writes findings."
+```
+
+You can also set or auto-generate the description later with `hermes profile describe` — see the [Kanban guide](./features/kanban#auto-vs-manual-orchestration) for the full routing model.
+
 ### Clone config only (`--clone`)
 
 ```bash
@@ -71,6 +79,7 @@ coder gateway start           # start coder's gateway
 coder doctor                  # check coder's health
 coder skills list             # list coder's skills
 coder config set model.default anthropic/claude-sonnet-4
+hermes profile set-model coder --provider openrouter --model anthropic/claude-sonnet-4
 ```
 
 The alias works with every hermes subcommand — it's just `hermes -p <name>` under the hood.
@@ -172,10 +181,28 @@ Each profile has its own:
 - **`.env`** — API keys, bot tokens
 - **`SOUL.md`** — personality and instructions
 
+Set the profile's default main model with `profile set-model`. This writes only that profile's `config.yaml`; it does not store API keys and it does not change other profiles:
+
+```bash
+hermes profile set-model coder --provider openrouter --model anthropic/claude-sonnet-4
+hermes profile set-model default --provider anthropic --model claude-sonnet-4-5
+hermes profile show coder
+```
+
+You can still edit the config directly if needed:
+
 ```bash
 coder config set model.default anthropic/claude-sonnet-4
-echo "You are a focused coding assistant." > ~/.hermes/profiles/coder/SOUL.md
+coder config set model.provider anthropic
 ```
+
+Profile defaults are defaults, not locks. Precedence is:
+
+1. Explicit runtime overrides: `hermes chat --model ...`, `--provider ...`, slash/session model switching, cron job `model`/`provider`, and delegation-specific model/provider settings.
+2. The active profile's `config.yaml` main model (`model.provider` + `model.default`).
+3. Environment variables and provider auto-detection fallback.
+
+Changing a profile's model affects new sessions. Restart any gateway or long-running session for that profile to pick up the change.
 
 If you want this profile to work in a specific project by default, also set its own `terminal.cwd`:
 

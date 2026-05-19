@@ -21,6 +21,7 @@ Top-level command for managing profiles. Running `hermes profile` without a subc
 | `create` | Create a new profile. |
 | `delete` | Delete a profile. |
 | `show` | Show details about a profile. |
+| `set-model` | Set a profile's default main model/provider in its `config.yaml`. |
 | `alias` | Regenerate the shell alias for a profile. |
 | `rename` | Rename a profile. |
 | `export` | Export a profile to a tar.gz archive. |
@@ -35,16 +36,16 @@ Top-level command for managing profiles. Running `hermes profile` without a subc
 hermes profile list
 ```
 
-Lists all profiles. The currently active profile is marked with `*`.
+Lists all profiles, including each profile's configured provider/model when set. The currently active profile is marked with `◆`; unset values display as `(not set)`.
 
 **Example:**
 
 ```bash
 $ hermes profile list
-  default
-* work
-  dev
-  personal
+  Profile          Provider         Model                        Gateway      Alias        Distribution
+  default          openrouter       anthropic/claude-sonnet-4    stopped      —            —
+◆ work             anthropic        claude-sonnet-4-5            stopped      work         —
+  dev              (not set)        (not set)                    stopped      dev          —
 ```
 
 No options.
@@ -83,6 +84,8 @@ Creates a new profile.
 | `--clone-all` | Copy everything (config, memories, skills, sessions, state) from the current profile. |
 | `--clone-from <profile>` | Clone from a specific profile instead of the current one. Used with `--clone` or `--clone-all`. |
 | `--no-alias` | Skip wrapper script creation. |
+| `--description "<text>"` | One- or two-sentence description of what this profile is good at. Used by the kanban orchestrator to route tasks based on role instead of profile name alone. Skip and add later via `hermes profile describe`. Persisted in `<profile_dir>/profile.yaml`. |
+| `--no-skills` | Create an **empty** profile with zero bundled skills enabled. Writes a `.no-skills` marker into the profile so future `hermes update` runs won't re-seed the bundled set, and refuses to combine with `--clone` / `--clone-all` (which would copy skills in anyway). Useful for narrow orchestrator profiles or sandbox profiles that should not inherit the full skill catalog. |
 
 Creating a profile does **not** make that profile directory the default project/workspace directory for terminal commands. If you want a profile to start in a specific project, set `terminal.cwd` in that profile's `config.yaml`.
 
@@ -100,6 +103,40 @@ hermes profile create backup --clone-all
 
 # Clone config from a specific profile
 hermes profile create work2 --clone --clone-from work
+```
+
+## `hermes profile describe`
+
+```bash
+hermes profile describe [<name>] [options]
+```
+
+Read or set a profile's description. The description is consumed by the kanban orchestrator to route tasks based on what each profile is good at, rather than guessing from the profile name alone. Persisted in `<profile_dir>/profile.yaml` so it survives reboots and is shared with the gateway.
+
+With no flags, prints the current description (or `(no description set for '<name>')` if empty).
+
+| Argument / Option | Description |
+|-------------------|-------------|
+| `<name>` | Profile to describe. Required unless `--all --auto` is used. |
+| `--text "<text>"` | Set the description to this exact text (user-authored). Overwrites any existing description. |
+| `--auto` | Auto-generate a 1-2 sentence description via the auxiliary LLM, based on the profile's installed skills, configured model, and name. Configure the model under `auxiliary.profile_describer` in `config.yaml`. Auto-generated descriptions are marked `description_auto: true` so the dashboard can flag them for review. |
+| `--overwrite` | With `--auto`, replace user-authored descriptions too (default: skip profiles whose description was set explicitly). |
+| `--all` | With `--auto`, sweep every profile missing a description. |
+
+**Examples:**
+
+```bash
+# Read the current description
+hermes profile describe researcher
+
+# Set it explicitly
+hermes profile describe researcher --text "Reads source code and writes findings."
+
+# Let the LLM generate one
+hermes profile describe researcher --auto
+
+# Fill in descriptions for every profile that doesn't have one
+hermes profile describe --all --auto
 ```
 
 ## `hermes profile delete`
@@ -146,13 +183,45 @@ This shows the profile's Hermes home directory, not the terminal working directo
 $ hermes profile show work
 Profile: work
 Path:    ~/.hermes/profiles/work
-Model:   anthropic/claude-sonnet-4 (anthropic)
+Config:  ~/.hermes/profiles/work/config.yaml
+Provider: anthropic
+Model:   anthropic/claude-sonnet-4
 Gateway: stopped
 Skills:  12
 .env:    exists
 SOUL.md: exists
 Alias:   ~/.local/bin/work
 ```
+
+## `hermes profile set-model`
+
+```bash
+hermes profile set-model <name> --provider <provider> --model <model> [--base-url <url>] [--context-length <n>]
+```
+
+Sets the default main model for one profile by writing that profile's `config.yaml`. This is scriptable and does not prompt for credentials.
+
+| Argument / Option | Description |
+|-------------------|-------------|
+| `<name>` | Profile to update. Use `default` for the built-in `~/.hermes` profile. |
+| `--provider <provider>` | Required provider id, for example `openrouter`, `anthropic`, or `openai-codex`. |
+| `--model <model>` | Required model id/name. |
+| `--base-url <url>` | Optional custom/direct endpoint base URL. If omitted, any stale `model.base_url` is cleared. |
+| `--context-length <n>` | Optional context length override. If omitted, any stale `model.context_length` override is cleared. |
+
+**Examples:**
+
+```bash
+hermes profile set-model coder --provider openrouter --model anthropic/claude-sonnet-4
+hermes profile set-model default --provider openai-codex --model gpt-5.5-codex
+hermes profile set-model local --provider custom --model llama --base-url http://localhost:8000/v1 --context-length 8192
+```
+
+Notes:
+
+- `profile set-model` updates only the target profile. It does not store API keys; configure credentials in that profile's `.env` or your environment.
+- Running gateways and existing sessions may keep their old loaded model. Restart the gateway or start a new session for the profile after changing it.
+- Override precedence remains: explicit invocation/session/job overrides (`--model`, `--provider`, slash model switching, cron job model/provider, delegation model/provider) > active profile `config.yaml` default > environment/provider auto-detection fallback.
 
 ## `hermes profile alias`
 
